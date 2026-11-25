@@ -1508,32 +1508,111 @@ func resolveRecipientJID(client *whatsmeow.Client, recipient string) (types.JID,
 	return recipientJID, nil
 }
 
-// resolveMentionJIDs maps mention entries (phone numbers or JIDs) to the JID
-// strings WhatsApp expects in ContextInfo.MentionedJID. Phone-number entries
-// contribute both the phone JID and, when known, its LID form so the mention
-// renders regardless of the group's addressing mode.
-func resolveMentionJIDs(client *whatsmeow.Client, mentions []string) []string {
-	var resolved []string
-	for _, mention := range mentions {
-		var jid types.JID
-		if strings.Contains(mention, "@") {
-			parsed, err := types.ParseJID(mention)
-			if err != nil {
-				fmt.Printf("Warning: skipping unparseable mention %q: %v\n", mention, err)
-				continue
-			}
-			jid = parsed
-		} else {
-			jid = types.JID{User: mention, Server: types.DefaultUserServer}
+// mentionUnresolved starts the answer to a send with a mention the bridge
+// cannot vouch for, and recipientUnresolved to a tagged send whose recipient
+// it cannot resolve from its local stores. Nothing is sent, and
+// neither answer carries an identifier.
+const (
+	mentionUnresolved   = "Mention unresolved"
+	recipientUnresolved = "Recipient unresolved"
+)
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
 		}
-		resolved = append(resolved, jid.String())
-		if jid.Server == types.DefaultUserServer {
-			if lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), jid); err == nil && !lid.IsEmpty() {
-				resolved = append(resolved, lid.String())
+	}
+	return true
+}
+
+// knownPN reports whether the local stores know pn (the LID map or the
+// contact store), with its LID when the LID map holds one. A store error is
+// returned, never read as not known.
+func knownPN(client *whatsmeow.Client, pn types.JID) (lid types.JID, ok bool, err error) {
+	ctx := context.Background()
+	if lid, err = client.Store.LIDs.GetLIDForPN(ctx, pn); err != nil || !lid.IsEmpty() {
+		return lid.ToNonAD(), err == nil, err
+	}
+	c, err := client.Store.Contacts.GetContact(ctx, pn)
+	return types.EmptyJID, err == nil && c.Found, err
+}
+
+// knownLID is knownPN for a LID, with its phone JID when the LID map holds one.
+func knownLID(client *whatsmeow.Client, lid types.JID) (pn types.JID, ok bool, err error) {
+	ctx := context.Background()
+	if pn, err = client.Store.LIDs.GetPNForLID(ctx, lid); err != nil || !pn.IsEmpty() {
+		return pn.ToNonAD(), err == nil, err
+	}
+	c, err := client.Store.Contacts.GetContact(ctx, lid)
+	return types.EmptyJID, err == nil && c.Found, err
+}
+
+// resolveMentionJIDs maps mention entries to the JID strings WhatsApp expects
+// in ContextInfo.MentionedJID, from the local stores only, and refuses the
+// whole list unless every entry is vouched for, so a requested tag is never
+// dropped or sent as plain text. `<digits>@s.whatsapp.net` needs that phone
+// known and `<digits>@lid` that LID known (in the LID map or the contact
+// store). Bare digits are read as a phone number only, the form this bridge
+// stores a mapped sender in, and need that phone known and the same digits
+// not known as a LID: a sender stored before its LID was mapped is stored as
+// the bare LID digits, so digits known both ways may be that sender. A store
+// error refuses too. Each entry contributes its phone JID and its LID when
+// both are known, so the mention renders whatever the chat's addressing mode.
+func resolveMentionJIDs(client *whatsmeow.Client, mentions []string) ([]string, error) {
+	var resolved []string
+	for i, mention := range mentions {
+		user, server := mention, ""
+		if at := strings.IndexByte(mention, '@'); at >= 0 {
+			user, server = mention[:at], mention[at+1:]
+		}
+		pn := types.JID{User: user, Server: types.DefaultUserServer}
+		lid := types.JID{User: user, Server: types.HiddenUserServer}
+		var vouched []types.JID
+		if isDigits(user) {
+			switch server {
+			case types.HiddenUserServer:
+				if lidPN, ok, err := knownLID(client, lid); ok && err == nil {
+					vouched = []types.JID{lid, lidPN}
+				}
+			case "", types.DefaultUserServer:
+				pnLID, ok, err := knownPN(client, pn)
+				if ok && err == nil && server == "" {
+					var asLID bool
+					_, asLID, err = knownLID(client, lid)
+					ok = !asLID
+				}
+				if ok && err == nil {
+					vouched = []types.JID{pn, pnLID}
+				}
+			}
+		}
+		if vouched == nil {
+			return nil, fmt.Errorf("%s: mention %d of %d", mentionUnresolved, i+1, len(mentions))
+		}
+		for _, j := range vouched {
+			if !j.IsEmpty() {
+				resolved = append(resolved, j.String())
 			}
 		}
 	}
-	return resolved
+	return resolved, nil
+}
+
+// localRecipientJID is resolveRecipientJID with no remote lookup, for a tagged
+// send: a phone recipient goes to its LID from the local LID map, or the send
+// is refused, a store error included.
+func localRecipientJID(client *whatsmeow.Client, jid types.JID) (types.JID, error) {
+	if jid.Server != types.DefaultUserServer {
+		return jid, nil
+	}
+	if lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), jid.ToNonAD()); err == nil && !lid.IsEmpty() {
+		return lid, nil
+	}
+	return types.EmptyJID, fmt.Errorf("%s: no LID for this chat in the local store", recipientUnresolved)
 }
 
 // Function to send a WhatsApp message
@@ -1542,7 +1621,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		return false, "Not connected to WhatsApp", ""
 	}
 
-	mentionedJIDs := resolveMentionJIDs(client, mentions)
+	// Before anything else that could send: a mention the bridge cannot vouch
+	// for fails the whole send.
+	mentionedJIDs, mentionErr := resolveMentionJIDs(client, mentions)
+	if mentionErr != nil {
+		return false, mentionErr.Error(), ""
+	}
 
 	var settingsLookupJID types.JID
 	var err error
@@ -1565,7 +1649,14 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	// under @s.whatsapp.net (matches what list_chats / list_messages expect).
 	storageJID := settingsLookupJID
 
-	recipientJID, err := resolveRecipientJID(client, recipient)
+	// A tagged send makes no remote lookup before it sends, so it never waits
+	// past its caller.
+	var recipientJID types.JID
+	if len(mentions) > 0 {
+		recipientJID, err = localRecipientJID(client, settingsLookupJID)
+	} else {
+		recipientJID, err = resolveRecipientJID(client, recipient)
+	}
 	if err != nil {
 		return false, err.Error(), ""
 	}

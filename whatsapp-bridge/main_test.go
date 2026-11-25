@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,8 +18,10 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -3227,50 +3230,83 @@ func TestResolveDeviceName(t *testing.T) {
 	}
 }
 
-// TestResolveMentionJIDs verifies mapping of mention entries to the JID
-// strings placed in ContextInfo.MentionedJID, including the dual phone+LID
-// form for LID-addressed groups.
+// mockContactStore answers the contacts in found as known, or err for every lookup.
+type mockContactStore struct {
+	store.NoopStore
+	found map[types.JID]bool
+	err   error
+}
+
+func (m *mockContactStore) GetContact(_ context.Context, jid types.JID) (types.ContactInfo, error) {
+	if m.err != nil {
+		return types.ContactInfo{}, m.err
+	}
+	return types.ContactInfo{Found: m.found[jid]}, nil
+}
+
+// failingLIDStore is mockLIDStore whose lookups in one direction fail.
+type failingLIDStore struct {
+	mockLIDStore
+	failPN, failLID bool
+}
+
+var errStore = errors.New("database is locked")
+
+func (m *failingLIDStore) GetLIDForPN(ctx context.Context, pn types.JID) (types.JID, error) {
+	if m.failPN {
+		return types.EmptyJID, errStore
+	}
+	return m.mockLIDStore.GetLIDForPN(ctx, pn)
+}
+
+func (m *failingLIDStore) GetPNForLID(ctx context.Context, lid types.JID) (types.JID, error) {
+	if m.failLID {
+		return types.EmptyJID, errStore
+	}
+	return m.mockLIDStore.GetPNForLID(ctx, lid)
+}
+
+// TestResolveMentionJIDs verifies that a mention is tagged only from the
+// local stores, bare digits only as a known phone number whose digits are not
+// also a known LID, with the dual phone+LID form when both are known, and that
+// anything else refuses the whole list without naming the entry.
 func TestResolveMentionJIDs(t *testing.T) {
 	phonePN := types.JID{User: "12025551234", Server: types.DefaultUserServer}
 	phoneLID := types.JID{User: "111222333444555", Server: types.HiddenUserServer}
-	lidStore := &mockLIDStore{lidByPN: map[types.JID]types.JID{phonePN: phoneLID}}
+	contactPN := types.JID{User: "6281234567", Server: types.DefaultUserServer}
+	contactLID := types.JID{User: "999888777666555", Server: types.HiddenUserServer}
+	// One person's LID whose digits are another person's known phone number.
+	bothPN := types.JID{User: "4915112345678", Server: types.DefaultUserServer}
+	bothLID := types.JID{User: "4915112345678", Server: types.HiddenUserServer}
+	lidStore := &mockLIDStore{
+		lidByPN: map[types.JID]types.JID{phonePN: phoneLID},
+		pnByLID: map[types.JID]types.JID{phoneLID: phonePN},
+	}
 	client := newTestClient(lidStore)
+	client.Store.Contacts = &mockContactStore{found: map[types.JID]bool{contactPN: true, contactLID: true, bothPN: true, bothLID: true}}
 
-	cases := []struct {
+	ok := []struct {
 		name     string
 		mentions []string
 		want     []string
 	}{
-		{
-			"phone number with LID mapping yields both forms",
-			[]string{"12025551234"},
-			[]string{phonePN.String(), phoneLID.String()},
-		},
-		{
-			"phone number without LID mapping yields phone JID only",
-			[]string{"19998887777"},
-			[]string{"19998887777@" + types.DefaultUserServer},
-		},
-		{
-			"explicit LID JID passed through unchanged",
-			[]string{phoneLID.String()},
-			[]string{phoneLID.String()},
-		},
-		{
-			"unparseable entry skipped",
-			[]string{"1.2.3@s.whatsapp.net", "12025551234"},
-			[]string{phonePN.String(), phoneLID.String()},
-		},
-		{
-			"empty input yields nil",
-			nil,
-			nil,
-		},
+		{"bare phone digits in the LID map yield both forms", []string{phonePN.User}, []string{phonePN.String(), phoneLID.String()}},
+		{"a phone JID in the LID map yields both forms", []string{phonePN.String()}, []string{phonePN.String(), phoneLID.String()}},
+		{"a mapped LID yields the LID and its phone", []string{phoneLID.String()}, []string{phoneLID.String(), phonePN.String()}},
+		{"a LID in the contact store", []string{contactLID.String()}, []string{contactLID.String()}},
+		// A known limit: had an unmapped, unnamed sender been stored as
+		// these digits, nothing local could tell it from this phone.
+		{"bare digits of a phone in the contact store, not known as a LID", []string{contactPN.User}, []string{contactPN.String()}},
+		{"a phone JID in the contact store", []string{contactPN.String()}, []string{contactPN.String()}},
+		{"an explicit form picks its reading when bare digits would be ambiguous", []string{bothLID.String(), bothPN.String()}, []string{bothLID.String(), bothPN.String()}},
+		{"empty input yields nil", nil, nil},
 	}
-
-	for _, tc := range cases {
+	for _, tc := range ok {
 		t.Run(tc.name, func(t *testing.T) {
-			got := resolveMentionJIDs(client, tc.mentions)
+			got, err := resolveMentionJIDs(client, tc.mentions)
+			if err != nil {
+				t.Fatalf("resolveMentionJIDs(%v) error %v", tc.mentions, err)
+			}
 			if len(got) != len(tc.want) {
 				t.Fatalf("resolveMentionJIDs(%v) = %v, want %v", tc.mentions, got, tc.want)
 			}
@@ -3280,6 +3316,139 @@ func TestResolveMentionJIDs(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	refused := []struct {
+		name     string
+		mentions []string
+		want     string
+	}{
+		{"bare digits known as both a phone and a LID", []string{phonePN.User, bothPN.User}, "Mention unresolved: mention 2 of 2"},
+		// Bare digits are never read as a LID: a sender stored as its LID digits.
+		{"bare digits of a mapped LID", []string{phoneLID.User}, "Mention unresolved: mention 1 of 1"},
+		{"bare digits of a LID in the contact store", []string{contactLID.User}, "Mention unresolved: mention 1 of 1"},
+		// A sender stored as bare LID digits whose LID the bridge never mapped or named.
+		{"bare digits known as neither", []string{"555666777888999"}, "Mention unresolved: mention 1 of 1"},
+		{"a phone JID the stores do not know", []string{"19998887777@s.whatsapp.net"}, "Mention unresolved: mention 1 of 1"},
+		{"an unknown LID", []string{"555666777888999@lid"}, "Mention unresolved: mention 1 of 1"},
+		{"a LID's digits as a phone JID", []string{contactLID.User + "@s.whatsapp.net"}, "Mention unresolved: mention 1 of 1"},
+		{"unparseable entry", []string{"1.2.3@s.whatsapp.net", phonePN.User}, "Mention unresolved: mention 1 of 2"},
+		{"a device JID", []string{"12025551234:3@s.whatsapp.net"}, "Mention unresolved: mention 1 of 1"},
+		{"a group", []string{"120363001@g.us"}, "Mention unresolved: mention 1 of 1"},
+		{"a name", []string{"dewi"}, "Mention unresolved: mention 1 of 1"},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveMentionJIDs(client, tc.mentions)
+			if err == nil || err.Error() != tc.want || got != nil {
+				t.Fatalf("resolveMentionJIDs(%v) = %v, %v; want nil, %q", tc.mentions, got, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestResolveMentionJIDs_StoreError verifies that a failing store lookup
+// refuses the whole send, and is never read as evidence for the other reading.
+func TestResolveMentionJIDs_StoreError(t *testing.T) {
+	pn := types.JID{User: "12025551234", Server: types.DefaultUserServer}
+	lid := types.JID{User: "111222333444555", Server: types.HiddenUserServer}
+	contactPN := types.JID{User: "6281234567", Server: types.DefaultUserServer}
+	contactLID := types.JID{User: "999888777666555", Server: types.HiddenUserServer}
+	mapped := mockLIDStore{lidByPN: map[types.JID]types.JID{pn: lid}, pnByLID: map[types.JID]types.JID{lid: pn}}
+	contacts := map[types.JID]bool{contactPN: true, contactLID: true}
+	cases := []struct {
+		name            string
+		failPN, failLID bool
+		contactErr      bool
+		mentions        []string
+	}{
+		{"the phone lookup fails for bare digits", true, false, false, []string{contactPN.User}},
+		{"the phone lookup fails for a phone JID", true, false, false, []string{contactPN.String()}},
+		{"the LID lookup fails for bare digits of a known phone", false, true, false, []string{pn.User}},
+		{"the LID lookup fails for a LID", false, true, false, []string{contactLID.String()}},
+		{"the contact lookup fails for bare digits", false, false, true, []string{contactPN.User}},
+		{"the contact lookup fails for a phone JID", false, false, true, []string{contactPN.String()}},
+		{"the contact lookup fails for a LID", false, false, true, []string{contactLID.String()}},
+		{"the contact lookup fails on the LID check of a mapped phone", false, false, true, []string{pn.User}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestClient(&failingLIDStore{mockLIDStore: mapped, failPN: tc.failPN, failLID: tc.failLID})
+			cs := &mockContactStore{found: contacts}
+			if tc.contactErr {
+				cs.err = errStore
+			}
+			client.Store.Contacts = cs
+			got, err := resolveMentionJIDs(client, tc.mentions)
+			if err == nil || err.Error() != "Mention unresolved: mention 1 of 1" || got != nil {
+				t.Fatalf("resolveMentionJIDs(%v) = %v, %v; want the refusal", tc.mentions, got, err)
+			}
+		})
+	}
+
+	client := newTestClient(&failingLIDStore{mockLIDStore: mapped, failPN: true})
+	if _, err := localRecipientJID(client, pn); err == nil || err.Error() != "Recipient unresolved: no LID for this chat in the local store" {
+		t.Fatalf("localRecipientJID with a failing LID store: error %v", err)
+	}
+}
+
+// TestResolveMentionJIDs_SQLStore runs the same rules through whatsmeow's own
+// SQL store (the LID map and the contact store the bridge uses), not a mock.
+func TestResolveMentionJIDs_SQLStore(t *testing.T) {
+	ctx := context.Background()
+	container, err := sqlstore.New(ctx, "sqlite3", "file:"+filepath.Join(t.TempDir(), "wa.db")+"?_foreign_keys=on", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer container.Close()
+	device := container.NewDevice()
+	own := types.JID{User: "6280000000", Server: types.DefaultUserServer}
+	device.ID = &own
+	// The device table only checks the signature sizes; the values are never verified here.
+	device.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
+	if err := device.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mappedPN := types.JID{User: "12025551234", Server: types.DefaultUserServer}
+	mappedLID := types.JID{User: "111222333444555", Server: types.HiddenUserServer}
+	namedLID := types.JID{User: "999888777666555", Server: types.HiddenUserServer}
+	namedPN := types.JID{User: "6281234567", Server: types.DefaultUserServer}
+	if err := device.LIDs.PutLIDMapping(ctx, mappedLID, mappedPN); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := device.Contacts.PutPushName(ctx, namedLID, "Budi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Contacts.PutContactName(ctx, namedPN, "Dewi", "Dewi Lestari"); err != nil {
+		t.Fatal(err)
+	}
+	// The named LID's digits are also a known phone number: bare digits are ambiguous.
+	if err := device.Contacts.PutContactName(ctx, types.JID{User: namedLID.User, Server: types.DefaultUserServer}, "X", "X"); err != nil {
+		t.Fatal(err)
+	}
+	client := &whatsmeow.Client{Store: device}
+
+	got, err := resolveMentionJIDs(client, []string{mappedPN.User, mappedLID.String(), namedLID.String(), namedPN.String()})
+	want := []string{mappedPN.String(), mappedLID.String(), mappedLID.String(), mappedPN.String(), namedLID.String(), namedPN.String()}
+	if err != nil || strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("resolveMentionJIDs = %v, %v; want %v", got, err, want)
+	}
+	for _, mentions := range [][]string{{namedLID.User}, {mappedLID.User}, {"555666777888999"}, {"19998887777@s.whatsapp.net"}} {
+		if got, err := resolveMentionJIDs(client, mentions); err == nil || err.Error() != "Mention unresolved: mention 1 of 1" {
+			t.Errorf("resolveMentionJIDs(%v) = %v, %v; want the refusal", mentions, got, err)
+		}
+	}
+
+	// A tagged send's recipient comes from the local LID map only.
+	if r, err := localRecipientJID(client, mappedPN); err != nil || r != mappedLID {
+		t.Errorf("localRecipientJID(mapped) = %v, %v", r, err)
+	}
+	group := types.JID{User: "120363001", Server: types.GroupServer}
+	if r, err := localRecipientJID(client, group); err != nil || r != group {
+		t.Errorf("localRecipientJID(group) = %v, %v", r, err)
+	}
+	if _, err := localRecipientJID(client, namedPN); err == nil || err.Error() != "Recipient unresolved: no LID for this chat in the local store" {
+		t.Errorf("localRecipientJID(unmapped) error = %v", err)
 	}
 }
 
