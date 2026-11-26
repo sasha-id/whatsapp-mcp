@@ -256,6 +256,13 @@ func NewMessageStore() (*MessageStore, error) {
 		}
 		return nil, err
 	}
+	if err := ensureGroupMemberSchema(db); err != nil {
+		_ = db.Close()
+		if waDB != nil {
+			_ = waDB.Close()
+		}
+		return nil, err
+	}
 
 	return &MessageStore{db: db, waDB: waDB}, nil
 }
@@ -1659,6 +1666,11 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	}
 	if err != nil {
 		return false, err.Error(), ""
+	}
+	if len(mentions) > 0 && recipientJID.Server == types.GroupServer {
+		if err := groupMentionsKnown(client, messageStore, recipientJID, mentions); err != nil {
+			return false, err.Error(), ""
+		}
 	}
 
 	msg := &waProto.Message{}
@@ -3259,12 +3271,16 @@ func main() {
 		connection.renderQR = func(code string) { qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout) }
 	}
 
+	groups := newGroupRefresher(connection.client.Load, messageStore, logger)
+	go groups.every()
+
 	// Setup event handling for messages and history sync
 	eventHandler := func(client *whatsmeow.Client, evt interface{}) {
 		if connection.client.Load() != client {
 			return
 		}
 		connection.handleEvent(evt)
+		applyGroupEvent(client, messageStore, evt, logger)
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
@@ -3354,6 +3370,7 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("✓ Successfully connected to WhatsApp servers")
+			go groups.refresh()
 
 		case *events.LoggedOut:
 			logger.Warnf("⚠️  Device logged out, please scan QR code to log in again")
