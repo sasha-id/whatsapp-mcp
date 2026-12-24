@@ -422,6 +422,18 @@ func (r *groupRefresher) refresh() {
 			groups[g.JID.String()] = membersOf(client, g.Participants)
 		}
 	}
+	// Deferred so that the names are stored after groupEvents is unlocked: an
+	// event need not wait for them.
+	defer func() {
+		if err != nil {
+			return
+		}
+		for _, g := range infos {
+			if err := r.store.StoreChatName(g.JID.String(), g.Name); err != nil {
+				r.logger.Warnf("Failed to store a group's name: %v", err)
+			}
+		}
+	}()
 	groupEvents.Lock()
 	defer groupEvents.Unlock()
 	replay := groupEvents.inFlight[r.store]
