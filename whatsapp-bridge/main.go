@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1626,34 +1627,16 @@ func localRecipientJID(client *whatsmeow.Client, jid types.JID) (types.JID, erro
 	return types.EmptyJID, fmt.Errorf("%s: no LID for this chat in the local store", recipientUnresolved)
 }
 
-// uploadMediaFile reads a media file and uploads it to WhatsApp's servers.
-func uploadMediaFile(ctx context.Context, sender mediaSender, mediaPath string) (data []byte, upload whatsmeow.UploadResponse, mediaType whatsmeow.MediaType, mimeType string, err error) {
-	data, err = os.ReadFile(mediaPath)
+// A failed upload's error can quote the upload URL, whose query authenticates it.
+var urlInError = regexp.MustCompile(`https?://[^\s"]+`)
+
+// uploadMedia uploads to WhatsApp's servers; its error is safe to log and return.
+func uploadMedia(ctx context.Context, sender mediaSender, data []byte, mediaType whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	upload, err := sender.Upload(ctx, data, mediaType)
 	if err != nil {
-		return nil, upload, "", "", fmt.Errorf("Error reading media file: %v", err)
+		err = errors.New(urlInError.ReplaceAllString(err.Error(), "[url]"))
 	}
-
-	mediaType, mimeType, _ = classifyMediaPath(mediaPath)
-	upload, err = sender.Upload(ctx, data, mediaType)
-	if err != nil {
-		return nil, upload, "", "", fmt.Errorf("Error uploading media: %v", err)
-	}
-
-	// Don't log the struct itself — UploadResponse carries the MediaKey
-	// and a signed CDN URL with authentication query parameters.
-	fmt.Printf("Media uploaded (%d bytes)\n", upload.FileLength)
-
-	// downloadMedia reconstructs DirectPath from the stored URL instead
-	// of persisting it directly (no column for it). extractDirectPathFromURL
-	// keeps the URL's query string on purpose (the CDN auth tokens); strip
-	// it from both sides before comparing so this only fires on an actual
-	// mismatch, not the query string that's expected to differ.
-	derivedPath, _, _ := strings.Cut(extractDirectPathFromURL(upload.URL), "?")
-	directPath, _, _ := strings.Cut(upload.DirectPath, "?")
-	if derivedPath != directPath {
-		fmt.Printf("Warning: upload path does not match derived download path; redownload of this attachment may fail\n")
-	}
-	return data, upload, mediaType, mimeType, nil
+	return upload, err
 }
 
 func newPhotoOrVideoMessage(mediaType whatsmeow.MediaType, mimeType, caption string, upload whatsmeow.UploadResponse) *waProto.Message {
@@ -1770,11 +1753,34 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 
 	// Check if we have media to send
 	if mediaPath != "" {
-		mediaData, uploaded, mediaType, mimeType, err := uploadMediaFile(context.Background(), client, mediaPath)
+		// Read media file
+		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, err.Error(), ""
+			return false, fmt.Sprintf("Error reading media file: %v", err), ""
 		}
-		upload = uploaded
+
+		mediaType, mimeType, _ := classifyMediaPath(mediaPath)
+
+		// Upload media to WhatsApp servers
+		upload, err = uploadMedia(context.Background(), client, mediaData, mediaType)
+		if err != nil {
+			return false, fmt.Sprintf("Error uploading media: %v", err), ""
+		}
+
+		// Don't log the struct itself — UploadResponse carries the MediaKey
+		// and a signed CDN URL with authentication query parameters.
+		fmt.Printf("Media uploaded (%d bytes)\n", upload.FileLength)
+
+		// downloadMedia reconstructs DirectPath from the stored URL instead
+		// of persisting it directly (no column for it). extractDirectPathFromURL
+		// keeps the URL's query string on purpose (the CDN auth tokens); strip
+		// it from both sides before comparing so this only fires on an actual
+		// mismatch, not the query string that's expected to differ.
+		derivedPath, _, _ := strings.Cut(extractDirectPathFromURL(upload.URL), "?")
+		directPath, _, _ := strings.Cut(upload.DirectPath, "?")
+		if derivedPath != directPath {
+			fmt.Printf("Warning: upload path does not match derived download path; redownload of this attachment may fail\n")
+		}
 
 		// Create the appropriate message type based on media type
 		switch mediaType {

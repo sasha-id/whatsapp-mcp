@@ -1,3 +1,4 @@
+import asyncio
 import os
 import signal
 import sys
@@ -441,6 +442,7 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, A
     When `caption` is provided, the file and text arrive as a single
     attachment-with-caption message (one bubble in the WA UI), instead of
     needing a separate follow-up send_message call. For group chats use the JID.
+    For several photos or videos use send_album.
 
     Args:
         recipient: Either a phone number with country code (no + or symbols),
@@ -459,26 +461,29 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, A
 
 
 @mcp.tool()
-def send_album(recipient: str, media_paths: list[str], caption: str = "") -> dict[str, Any]:
-    """Send two or more photos or videos as one WhatsApp album: one bubble, with the text as its caption.
+async def send_album(recipient: str, media_paths: list[str], caption: str = "") -> dict[str, Any]:
+    """Send two or more photos or videos as one WhatsApp album, with the text as its caption.
 
     Use this instead of several send_file calls or a separate send_message for
-    the text. Photos and videos only; documents and audio go with send_file.
-    From a client on another machine, stage each file with prepare_upload first.
+    the text. How the album is shown depends on WhatsApp. Photos and videos
+    only; documents, audio and files over 64 MB go with send_file. From a client
+    on another machine, stage each file with prepare_upload first.
 
     Args:
         recipient: Either a phone number with country code (no + or symbols),
                  or a JID (e.g., "123456789@s.whatsapp.net" or "123456789@g.us")
-        media_paths: Absolute paths to 2 to 100 photos and videos, in the order to show them
+        media_paths: Absolute paths to 2 to 30 photos and videos, in the order to show them
         caption: Optional text for the whole album; WhatsApp keeps it on the first item
 
     Returns:
-        A dictionary with success status, a status message and sent (media_path and
-        message id of each file that went out). When success is false, failed is the
-        file whose send failed, which may still have arrived, and not_sent the files
-        that were not sent: never send the whole album again without checking the chat.
+        A dictionary with success and message. The bridge also returns sent (media_path
+        and message id of each file that went out) and, on a failure, not_sent and
+        unconfirmed: the one message that may have arrived (without media_path it is the
+        album header, no file). When the message says the outcome is unknown, those fields
+        are missing. Unless it says nothing was sent, check the chat before sending again.
     """
-    return whatsapp_send_album(recipient, media_paths, caption)
+    # In a thread: a second album must not wait for this one and outlive its caller.
+    return await asyncio.to_thread(whatsapp_send_album, recipient, media_paths, caption)
 
 
 @mcp.tool()

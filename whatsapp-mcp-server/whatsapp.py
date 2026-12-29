@@ -22,8 +22,8 @@ WHATSMEOW_DB_PATH = os.getenv(
     os.path.join(_DEFAULT_BRIDGE_STORE_DIR, "whatsapp.db"),
 )
 WHATSAPP_API_BASE_URL = os.getenv("WHATSAPP_API_URL", "http://localhost:8080/api")
-# Longer than the bridge takes to answer at worst (albumTimeout + albumAnswerMargin in album.go).
-ALBUM_TIMEOUT_S = 13 * 60
+# Just above the bridge's albumTotalBudget (album.go), below the 60 s after which MCP clients commonly give up.
+ALBUM_TIMEOUT_S = 55
 
 _BRIDGE_TOKEN_PATH = os.path.join(os.path.dirname(WHATSMEOW_DB_PATH), ".bridge-token")
 

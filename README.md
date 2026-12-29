@@ -294,8 +294,9 @@ parent directories are not exposed.
 
 #### `send_album`
 
-Send 2 to 100 photos and videos as one WhatsApp album, with the text as its
-caption. Documents and audio are refused; send them with `send_file`.
+Send 2 to 30 photos and videos as one WhatsApp album, with the text as its
+caption. Documents, audio and files over 64 MB are refused; send them with
+`send_file`.
 
 **Parameters:**
 
@@ -304,12 +305,14 @@ caption. Documents and audio are refused; send them with `send_file`.
 - `caption` (optional): Text for the album; it is sent on the first item
 
 Every file is checked and uploaded before anything is sent, so a refused file or
-a failed upload sends nothing. If a send fails part way, the bridge stops and
-does not retry: `sent` lists the files that went out with their message IDs,
-`failed` is the one whose send failed (it may still have arrived), and
-`not_sent` lists the rest. The bridge stops an album after 10 minutes. Without
-an answer from the bridge the outcome is unknown, so check the chat before
-sending again.
+a failed upload sends nothing. The uploads have 35 seconds and the whole call 52,
+so that the answer arrives before MCP clients give up; when the uploads run out
+of time, send fewer or smaller files. If a send fails or is not confirmed, the
+bridge stops and does not retry: `sent` lists the files that went out with their
+message IDs, `unconfirmed` is the one message that may have arrived (without
+`media_path` it is the album header, not a file), and `not_sent` lists the rest.
+Without an answer from the bridge the outcome is unknown, so check the chat
+before sending again.
 
 An album is an `AlbumMessage` followed by one message per file that names it as
 its parent. Each file is stored in local history as its own message; the parent
