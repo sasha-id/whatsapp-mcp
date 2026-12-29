@@ -80,6 +80,31 @@ def test_a_running_album_does_not_hold_up_the_next_one(monkeypatch):
     assert [result["success"] for result in asyncio.run(two_albums())] == [True, True]
 
 
+def test_a_slow_send_file_does_not_hold_up_an_album(monkeypatch, tmp_path):
+    media = tmp_path / "report.pdf"
+    media.write_bytes(b"%PDF-1.4")
+    album_started = threading.Event()
+
+    def fake_post(url, json, headers=None, timeout=None):
+        if url.endswith("/album"):
+            album_started.set()
+            return _response(200, {"success": True, "message": "ok"})
+        return _response(200, {"success": album_started.wait(2), "message": "sent"})
+
+    monkeypatch.setattr(whatsapp.requests, "post", fake_post)
+
+    async def file_then_album():
+        call = main.mcp._tool_manager.call_tool
+        return await asyncio.gather(
+            call("send_file", {"recipient": CHAT, "media_path": str(media)}),
+            call("send_album", {"recipient": CHAT, "media_paths": PATHS}),
+        )
+
+    file_result, album_result = asyncio.run(file_then_album())
+    assert file_result == {"success": True, "message": "sent"}
+    assert album_result["success"] is True
+
+
 def test_partly_sent_album_says_which_files_went_out(monkeypatch):
     answer = {
         "success": False,

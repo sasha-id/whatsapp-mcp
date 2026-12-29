@@ -436,7 +436,7 @@ def mark_messages_read(
 
 
 @mcp.tool()
-def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, Any]:
+async def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, Any]:
     """Send a file (image, video, document) via WhatsApp, optionally with a caption.
 
     When `caption` is provided, the file and text arrive as a single
@@ -455,8 +455,8 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, A
         A dictionary containing success status and a status message
     """
 
-    # Call the whatsapp_send_file function
-    success, status_message = whatsapp_send_file(recipient, media_path, caption)
+    # In a thread: an album called meanwhile must not start late and outlive its caller.
+    success, status_message = await asyncio.to_thread(whatsapp_send_file, recipient, media_path, caption)
     return {"success": success, "message": status_message}
 
 

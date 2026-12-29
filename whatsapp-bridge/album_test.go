@@ -42,12 +42,14 @@ type fakeAlbumSender struct {
 	to       []types.JID
 	chat     types.JID // returned as SendResponse.Chat; empty: the recipient
 	onUpload func()
+	onSend   func()
 
 	failUpload, failSend int
 	uploadErr            error
 	// A call that hangs ignores its context, as one queued in whatsmeow does.
 	hangUpload, hangSend int
 	release              chan struct{}
+	free                 func() // lets a hanging call go on
 }
 
 func (f *fakeAlbumSender) IsConnected() bool { return true }
@@ -86,6 +88,9 @@ func (f *fakeAlbumSender) SendMessage(_ context.Context, to types.JID, msg *waPr
 	f.to = append(f.to, to)
 	n := len(f.sent)
 	f.mu.Unlock()
+	if f.onSend != nil {
+		f.onSend()
+	}
 	if n == f.hangSend {
 		<-f.release
 	}
@@ -110,7 +115,8 @@ func (f *fakeAlbumSender) counts() (uploads, sends int) {
 func albumFixture(t *testing.T, fake *fakeAlbumSender, names ...string) (http.HandlerFunc, *MessageStore, []string) {
 	t.Helper()
 	fake.release = make(chan struct{})
-	t.Cleanup(func() { close(fake.release) })
+	fake.free = sync.OnceFunc(func() { close(fake.release) })
+	t.Cleanup(fake.free)
 	root, err := canonicalizePath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -420,6 +426,11 @@ func TestAlbum_HangingUploadIsGivenUpAndNothingIsSent(t *testing.T) {
 	if _, sends := fake.counts(); sends != 0 {
 		t.Errorf("%d sends after the uploads ran out of time", sends)
 	}
+	fake.free()
+	time.Sleep(50 * time.Millisecond)
+	if uploads, _ := fake.counts(); uploads != 2 {
+		t.Errorf("%d uploads started, want none after the answer", uploads)
+	}
 }
 
 func TestAlbum_HangingSendIsGivenUpAndReported(t *testing.T) {
@@ -435,6 +446,49 @@ func TestAlbum_HangingSendIsGivenUpAndReported(t *testing.T) {
 	}
 	if _, sends := fake.counts(); sends != 3 {
 		t.Errorf("%d sends, want 3", sends)
+	}
+}
+
+// The store is held past the deadline, so time runs out while nothing is being sent.
+func TestAlbum_OutOfTimeBetweenSendsLeavesTheRestNotSent(t *testing.T) {
+	for name, sends := range map[string]int{"before the header": 0, "before the second item": 2} {
+		t.Run(name, func(t *testing.T) {
+			setAlbumBudgets(t, 100*time.Millisecond, 100*time.Millisecond)
+			fake := &fakeAlbumSender{}
+			h, ms, paths := albumFixture(t, fake, "1.jpg", "2.jpg", "3.jpg")
+			ms.db.SetMaxOpenConns(1)
+			holdStore := func() {
+				conn, err := ms.db.Conn(context.Background())
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				time.AfterFunc(200*time.Millisecond, func() { _ = conn.Close() })
+			}
+			fake.onUpload = func() {
+				if sends == 0 && len(fake.uploads) == len(paths) {
+					holdStore()
+				}
+			}
+			fake.onSend = func() {
+				if sends > 0 && len(fake.sent) == sends {
+					holdStore()
+				}
+			}
+
+			_, out := postAlbum(t, h, albumPN.User, paths, "")
+
+			sentFiles := max(sends-1, 0)
+			if out.Success || out.Unconfirmed != nil || len(out.Sent) != sentFiles || !reflect.DeepEqual(out.NotSent, paths[sentFiles:]) {
+				t.Errorf("answer %+v, unconfirmed %+v", out, out.Unconfirmed)
+			}
+			if strings.Contains(out.Message, "Nothing was sent") != (sends == 0) {
+				t.Errorf("message = %q", out.Message)
+			}
+			if _, n := fake.counts(); n != sends {
+				t.Errorf("%d sends, want %d", n, sends)
+			}
+		})
 	}
 }
 

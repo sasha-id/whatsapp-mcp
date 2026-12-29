@@ -79,10 +79,6 @@ func nothingSent(paths []string, err error) SendAlbumResponse {
 // within returns when f does or when ctx ends, whichever is first: whatsmeow
 // does not watch the context while a call waits for its locks.
 func within[T any](ctx context.Context, f func() (T, error)) (T, error) {
-	var none T
-	if ctx.Err() != nil {
-		return none, ctx.Err()
-	}
 	type result struct {
 		value T
 		err   error
@@ -96,6 +92,7 @@ func within[T any](ctx context.Context, f func() (T, error)) (T, error) {
 	case r := <-done:
 		return r.value, r.err
 	case <-ctx.Done():
+		var none T
 		return none, ctx.Err()
 	}
 }
@@ -140,6 +137,9 @@ func uploadAlbum(ctx context.Context, client *whatsmeow.Client, sender mediaSend
 	header := &waE2E.AlbumMessage{ExpectedImageCount: &images, ExpectedVideoCount: &videos}
 	album := &uploadedAlbum{recipient: recipientJID, messages: []*waProto.Message{{AlbumMessage: header}}}
 	for _, path := range paths {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("Error reading media file: %v", err)
@@ -195,6 +195,14 @@ func sendAlbum(start time.Time, client *whatsmeow.Client, sender mediaSender, me
 	out := SendAlbumResponse{Sent: []AlbumItem{}}
 	var header whatsmeow.SendResponse
 	for i, msg := range album.messages {
+		if ctx.Err() != nil {
+			if i == 0 {
+				return nothingSent(paths, errors.New("The time ran out; try fewer or smaller files"))
+			}
+			out.NotSent = paths[i-1:]
+			out.Message = fmt.Sprintf("%d of %d photos and videos were sent before the time ran out. Check the chat before sending again.", len(out.Sent), len(paths))
+			return out
+		}
 		// The ID is chosen here, so it is known even without an answer.
 		item, name := AlbumItem{ID: client.GenerateMessageID()}, "an empty album header"
 		if i > 0 {
