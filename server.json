@@ -65,6 +65,10 @@
       "description": "Send media file (image, video, document)"
     },
     {
+      "name": "send_album",
+      "description": "Send several photos and videos as one album with a caption"
+    },
+    {
       "name": "send_audio_message",
       "description": "Send voice message (auto-converts to Opus)"
     },

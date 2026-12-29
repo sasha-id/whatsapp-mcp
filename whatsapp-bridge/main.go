@@ -1357,6 +1357,8 @@ func applyChatEphemeralSettings(msg *waProto.Message, settings ChatEphemeralSett
 	}
 
 	switch {
+	case msg.AlbumMessage != nil:
+		msg.AlbumMessage.ContextInfo = mergeEphemeralContextInfo(msg.AlbumMessage.GetContextInfo(), settings)
 	case msg.ExtendedTextMessage != nil:
 		msg.ExtendedTextMessage.ContextInfo = mergeEphemeralContextInfo(msg.ExtendedTextMessage.GetContextInfo(), settings)
 	case msg.ImageMessage != nil:
@@ -1470,22 +1472,24 @@ func handleMessageRevoke(messageStore *MessageStore, msg *waProto.Message, chatJ
 	}
 }
 
+// parseRecipientJID parses a JID, or takes a bare phone number as a personal chat.
+func parseRecipientJID(recipient string) (types.JID, error) {
+	if !strings.Contains(recipient, "@") {
+		return types.JID{User: recipient, Server: types.DefaultUserServer}, nil
+	}
+	jid, err := types.ParseJID(recipient)
+	if err != nil {
+		return types.JID{}, fmt.Errorf("Error parsing JID: %v", err)
+	}
+	return jid, nil
+}
+
 // resolveRecipientJID parses a phone number or JID string and resolves PN -> LID
 // for personal chats before sending.
 func resolveRecipientJID(client *whatsmeow.Client, recipient string) (types.JID, error) {
-	var recipientJID types.JID
-	var err error
-
-	if strings.Contains(recipient, "@") {
-		recipientJID, err = types.ParseJID(recipient)
-		if err != nil {
-			return types.JID{}, fmt.Errorf("Error parsing JID: %v", err)
-		}
-	} else {
-		recipientJID = types.JID{
-			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
-		}
+	recipientJID, err := parseRecipientJID(recipient)
+	if err != nil {
+		return types.JID{}, err
 	}
 
 	// For personal chats, resolve phone number JID to LID (Linked Identity).
@@ -1622,6 +1626,101 @@ func localRecipientJID(client *whatsmeow.Client, jid types.JID) (types.JID, erro
 	return types.EmptyJID, fmt.Errorf("%s: no LID for this chat in the local store", recipientUnresolved)
 }
 
+// uploadMediaFile reads a media file and uploads it to WhatsApp's servers.
+func uploadMediaFile(ctx context.Context, sender mediaSender, mediaPath string) (data []byte, upload whatsmeow.UploadResponse, mediaType whatsmeow.MediaType, mimeType string, err error) {
+	data, err = os.ReadFile(mediaPath)
+	if err != nil {
+		return nil, upload, "", "", fmt.Errorf("Error reading media file: %v", err)
+	}
+
+	mediaType, mimeType, _ = classifyMediaPath(mediaPath)
+	upload, err = sender.Upload(ctx, data, mediaType)
+	if err != nil {
+		return nil, upload, "", "", fmt.Errorf("Error uploading media: %v", err)
+	}
+
+	// Don't log the struct itself — UploadResponse carries the MediaKey
+	// and a signed CDN URL with authentication query parameters.
+	fmt.Printf("Media uploaded (%d bytes)\n", upload.FileLength)
+
+	// downloadMedia reconstructs DirectPath from the stored URL instead
+	// of persisting it directly (no column for it). extractDirectPathFromURL
+	// keeps the URL's query string on purpose (the CDN auth tokens); strip
+	// it from both sides before comparing so this only fires on an actual
+	// mismatch, not the query string that's expected to differ.
+	derivedPath, _, _ := strings.Cut(extractDirectPathFromURL(upload.URL), "?")
+	directPath, _, _ := strings.Cut(upload.DirectPath, "?")
+	if derivedPath != directPath {
+		fmt.Printf("Warning: upload path does not match derived download path; redownload of this attachment may fail\n")
+	}
+	return data, upload, mediaType, mimeType, nil
+}
+
+func newPhotoOrVideoMessage(mediaType whatsmeow.MediaType, mimeType, caption string, upload whatsmeow.UploadResponse) *waProto.Message {
+	msg := &waProto.Message{}
+	if mediaType == whatsmeow.MediaVideo {
+		msg.VideoMessage = &waProto.VideoMessage{
+			Caption:       proto.String(caption),
+			Mimetype:      proto.String(mimeType),
+			URL:           &upload.URL,
+			DirectPath:    &upload.DirectPath,
+			MediaKey:      upload.MediaKey,
+			FileEncSHA256: upload.FileEncSHA256,
+			FileSHA256:    upload.FileSHA256,
+			FileLength:    &upload.FileLength,
+		}
+	} else {
+		msg.ImageMessage = &waProto.ImageMessage{
+			Caption:       proto.String(caption),
+			Mimetype:      proto.String(mimeType),
+			URL:           &upload.URL,
+			DirectPath:    &upload.DirectPath,
+			MediaKey:      upload.MediaKey,
+			FileEncSHA256: upload.FileEncSHA256,
+			FileSHA256:    upload.FileSHA256,
+			FileLength:    &upload.FileLength,
+		}
+	}
+	return msg
+}
+
+// storeOutboundMessage saves a message this client just sent.
+//
+// whatsmeow does not re-emit events.Message for messages this client
+// itself just sent, so without an explicit StoreMessage call here
+// list_messages / get_last_interaction never see our own outbound
+// traffic until WhatsApp's multi-device sync echoes them back.
+func storeOutboundMessage(client *whatsmeow.Client, messageStore *MessageStore, storageJID types.JID, resp whatsmeow.SendResponse, content, mediaPath string, upload whatsmeow.UploadResponse, quotedMsgID string) {
+	if messageStore != nil && client.Store != nil && client.Store.ID != nil {
+		// Normalize @lid recipients to phone JID so outbound rows land in
+		// the same chat row as inbound (which handleMessage normalizes via
+		// resolveLIDChat). Otherwise sending to an @lid input would
+		// fragment the chat under a separate jid.
+		persistJID := resolveUserJID(client, storageJID, types.EmptyJID)
+		chatJID := persistJID.String()
+		senderUser := client.Store.ID.User
+		timestamp := resp.Timestamp
+		if timestamp.IsZero() {
+			timestamp = time.Now()
+		}
+
+		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := outboundMediaRow(mediaPath, upload)
+
+		// Pass empty name so StoreChat preserves any existing resolved
+		// contact/group name; we don't have one available here and
+		// must not clobber names from inbound handling or history sync.
+		if chatErr := messageStore.StoreChat(chatJID, "", timestamp); chatErr != nil {
+			fmt.Printf("Warning: failed to store outbound chat metadata: %v\n", chatErr)
+		}
+		if storeErr := messageStore.StoreMessage(
+			resp.ID, chatJID, senderUser, content, timestamp, true,
+			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, quotedMsgID,
+		); storeErr != nil {
+			fmt.Printf("Warning: failed to persist outbound message: %v\n", storeErr)
+		}
+	}
+}
+
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, quotedMsgID string, quotedSenderJID string, quotedContent string, mentions []string) (bool, string, string) {
 	if !client.IsConnected() {
@@ -1635,19 +1734,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		return false, mentionErr.Error(), ""
 	}
 
-	var settingsLookupJID types.JID
-	var err error
-
-	if strings.Contains(recipient, "@") {
-		settingsLookupJID, err = types.ParseJID(recipient)
-		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err), ""
-		}
-	} else {
-		settingsLookupJID = types.JID{
-			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
-		}
+	settingsLookupJID, err := parseRecipientJID(recipient)
+	if err != nil {
+		return false, err.Error(), ""
 	}
 
 	// Capture pre-LID-resolution JID for SQLite storage.
@@ -1681,48 +1770,16 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 
 	// Check if we have media to send
 	if mediaPath != "" {
-		// Read media file
-		mediaData, err := os.ReadFile(mediaPath)
+		mediaData, uploaded, mediaType, mimeType, err := uploadMediaFile(context.Background(), client, mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err), ""
+			return false, err.Error(), ""
 		}
-
-		mediaType, mimeType, _ := classifyMediaPath(mediaPath)
-
-		// Upload media to WhatsApp servers
-		upload, err = client.Upload(context.Background(), mediaData, mediaType)
-		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err), ""
-		}
-
-		// Don't log the struct itself — UploadResponse carries the MediaKey
-		// and a signed CDN URL with authentication query parameters.
-		fmt.Printf("Media uploaded (%d bytes)\n", upload.FileLength)
-
-		// downloadMedia reconstructs DirectPath from the stored URL instead
-		// of persisting it directly (no column for it). extractDirectPathFromURL
-		// keeps the URL's query string on purpose (the CDN auth tokens); strip
-		// it from both sides before comparing so this only fires on an actual
-		// mismatch, not the query string that's expected to differ.
-		derivedPath, _, _ := strings.Cut(extractDirectPathFromURL(upload.URL), "?")
-		directPath, _, _ := strings.Cut(upload.DirectPath, "?")
-		if derivedPath != directPath {
-			fmt.Printf("Warning: upload path does not match derived download path; redownload of this attachment may fail\n")
-		}
+		upload = uploaded
 
 		// Create the appropriate message type based on media type
 		switch mediaType {
-		case whatsmeow.MediaImage:
-			msg.ImageMessage = &waProto.ImageMessage{
-				Caption:       proto.String(message),
-				Mimetype:      proto.String(mimeType),
-				URL:           &upload.URL,
-				DirectPath:    &upload.DirectPath,
-				MediaKey:      upload.MediaKey,
-				FileEncSHA256: upload.FileEncSHA256,
-				FileSHA256:    upload.FileSHA256,
-				FileLength:    &upload.FileLength,
-			}
+		case whatsmeow.MediaImage, whatsmeow.MediaVideo:
+			msg = newPhotoOrVideoMessage(mediaType, mimeType, message, upload)
 		case whatsmeow.MediaAudio:
 			// Handle ogg audio files
 			var seconds uint32 = 30 // Default fallback
@@ -1752,17 +1809,6 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				Seconds:       proto.Uint32(seconds),
 				PTT:           proto.Bool(true),
 				Waveform:      waveform,
-			}
-		case whatsmeow.MediaVideo:
-			msg.VideoMessage = &waProto.VideoMessage{
-				Caption:       proto.String(message),
-				Mimetype:      proto.String(mimeType),
-				URL:           &upload.URL,
-				DirectPath:    &upload.DirectPath,
-				MediaKey:      upload.MediaKey,
-				FileEncSHA256: upload.FileEncSHA256,
-				FileSHA256:    upload.FileSHA256,
-				FileLength:    &upload.FileLength,
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
@@ -1839,38 +1885,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
-	// whatsmeow does not re-emit events.Message for messages this client
-	// itself just sent, so without an explicit StoreMessage call here
-	// list_messages / get_last_interaction never see our own outbound
-	// traffic until WhatsApp's multi-device sync echoes them back.
-	if messageStore != nil && client.Store != nil && client.Store.ID != nil {
-		// Normalize @lid recipients to phone JID so outbound rows land in
-		// the same chat row as inbound (which handleMessage normalizes via
-		// resolveLIDChat). Otherwise sending to an @lid input would
-		// fragment the chat under a separate jid.
-		persistJID := resolveUserJID(client, storageJID, types.EmptyJID)
-		chatJID := persistJID.String()
-		senderUser := client.Store.ID.User
-		timestamp := resp.Timestamp
-		if timestamp.IsZero() {
-			timestamp = time.Now()
-		}
-
-		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := outboundMediaRow(mediaPath, upload)
-
-		// Pass empty name so StoreChat preserves any existing resolved
-		// contact/group name; we don't have one available here and
-		// must not clobber names from inbound handling or history sync.
-		if chatErr := messageStore.StoreChat(chatJID, "", timestamp); chatErr != nil {
-			fmt.Printf("Warning: failed to store outbound chat metadata: %v\n", chatErr)
-		}
-		if storeErr := messageStore.StoreMessage(
-			resp.ID, chatJID, senderUser, message, timestamp, true,
-			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, quotedMsgID,
-		); storeErr != nil {
-			fmt.Printf("Warning: failed to persist outbound message: %v\n", storeErr)
-		}
-	}
+	storeOutboundMessage(client, messageStore, storageJID, resp, message, mediaPath, upload, quotedMsgID)
 
 	return true, fmt.Sprintf("Message sent to %s", recipient), resp.ID
 }
@@ -2602,8 +2617,8 @@ func extractDirectPathFromURL(url string) string {
 // bearer-token check and a Host-header allow-list (loopback only). See
 // auth.go for the rationale.
 //
-// Outbound media: req.MediaPath in /api/send is validated against
-// allowedMediaRoots before sendWhatsAppMessage ever sees it. See
+// Outbound media: req.MediaPath in /api/send and req.MediaPaths in /api/album
+// are validated against allowedMediaRoots before anything reads them. See
 // media_path.go.
 func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, token string, allowedMediaRoots []string, connections ...*connectionManager) *http.ServeMux {
 	allowedHosts := buildAllowedHosts(port)
@@ -2710,6 +2725,9 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			ID:      sentID,
 		})
 	}))
+
+	// Handler for sending photos and videos as one album (see album.go)
+	mux.HandleFunc("/api/album", auth(albumHandler(client, client, messageStore, allowedMediaRoots)))
 
 	// Handler for explicitly sending read receipts for selected messages.
 	mux.HandleFunc("/api/mark-read", auth(func(w http.ResponseWriter, r *http.Request) {

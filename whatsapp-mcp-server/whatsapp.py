@@ -22,6 +22,8 @@ WHATSMEOW_DB_PATH = os.getenv(
     os.path.join(_DEFAULT_BRIDGE_STORE_DIR, "whatsapp.db"),
 )
 WHATSAPP_API_BASE_URL = os.getenv("WHATSAPP_API_URL", "http://localhost:8080/api")
+# Longer than the bridge takes to answer at worst (albumTimeout + albumAnswerMargin in album.go).
+ALBUM_TIMEOUT_S = 13 * 60
 
 _BRIDGE_TOKEN_PATH = os.path.join(os.path.dirname(WHATSMEOW_DB_PATH), ".bridge-token")
 
@@ -1237,6 +1239,24 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
         return False, f"Error parsing response: {response.text}"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
+
+
+def send_album(recipient: str, media_paths: list[str], caption: str = "") -> dict[str, Any]:
+    """Send photos and videos as one album; returns the bridge's answer, which names every file sent."""
+    payload = {"recipient": recipient, "media_paths": media_paths, "caption": caption}
+    try:
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/album", json=payload, headers=_bridge_headers(), timeout=ALBUM_TIMEOUT_S
+        )
+        if response.status_code == 200 or response.headers.get("Content-Type") == "application/json":
+            return response.json()
+        return {"success": False, "message": f"Error: HTTP {response.status_code} - {response.text}"}
+    except (requests.RequestException, ValueError) as e:
+        return {
+            "success": False,
+            "message": f"No answer from the bridge, so the outcome is unknown: some or all files may have been sent. "
+            f"Check the chat before sending again. ({e})",
+        }
 
 
 def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:

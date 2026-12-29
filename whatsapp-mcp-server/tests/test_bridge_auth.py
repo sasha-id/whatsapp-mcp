@@ -79,6 +79,7 @@ def test_send_message_without_token_surfaces_bridge_401(monkeypatch, tmp_path):
     [
         ("send_message", ("12025551234", "hello"), "/send"),
         ("send_file", ("12025551234", "FILE"), "/send"),
+        ("send_album", ("12025551234", ["/outbox/1.jpg", "/outbox/2.jpg"]), "/album"),
         ("send_audio_message", ("12025551234", "FILE"), "/send"),
         ("download_media", ("msg-id", "12025551234@s.whatsapp.net"), "/download"),
         ("send_reaction", ("12025551234@s.whatsapp.net", "3AABCDEF01234567", "👍"), "/react"),
@@ -92,7 +93,7 @@ def test_bridge_post_helpers_include_auth_headers(monkeypatch, tmp_path, func_na
     resolved_args = tuple(str(media_file) if arg == "FILE" else arg for arg in args)
     monkeypatch.setenv("WHATSAPP_BRIDGE_TOKEN", "env-token")
 
-    def fake_post(url, json, headers=None):
+    def fake_post(url, json, headers=None, timeout=None):
         calls.append({"url": url, "json": json, "headers": headers})
         return DummyResponse()
 

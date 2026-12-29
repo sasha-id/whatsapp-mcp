@@ -292,13 +292,37 @@ additional absolute directories.
 For documents, recipients receive only the filename portion of `file_path`;
 parent directories are not exposed.
 
+#### `send_album`
+
+Send 2 to 100 photos and videos as one WhatsApp album, with the text as its
+caption. Documents and audio are refused; send them with `send_file`.
+
+**Parameters:**
+
+- `recipient` (required): Phone number or group JID
+- `media_paths` (required): Paths to the photos and videos, in the order to show them, inside the same media roots as `send_file`
+- `caption` (optional): Text for the album; it is sent on the first item
+
+Every file is checked and uploaded before anything is sent, so a refused file or
+a failed upload sends nothing. If a send fails part way, the bridge stops and
+does not retry: `sent` lists the files that went out with their message IDs,
+`failed` is the one whose send failed (it may still have arrived), and
+`not_sent` lists the rest. The bridge stops an album after 10 minutes. Without
+an answer from the bridge the outcome is unknown, so check the chat before
+sending again.
+
+An album is an `AlbumMessage` followed by one message per file that names it as
+its parent. Each file is stored in local history as its own message; the parent
+is not stored, since it has no text or media. How WhatsApp's apps display an
+album sent this way has not been tested.
+
 #### `prepare_upload`
 
 Get an upload URL for a file that lives on the client's machine, for a client
 that is not on the server's host (`http`/`sse` with `WHATSAPP_MEDIA_BASE_URL`
 set). Returns `url` and `media_path`: PUT the file's bytes to `url`
 (`curl --fail -T ./report.pdf "<url>"`; the body is streamed to disk, up to
-2 GiB), then pass `media_path` to `send_file` or `send_audio_message`. The file
+2 GiB), then pass `media_path` to `send_file`, `send_album` or `send_audio_message`. The file
 lands under `uploads/` in the first media root, so the bridge accepts it. Each
 URL takes one upload and expires after an hour or when the server restarts;
 uploads older than two hours are deleted when the next one is prepared.
@@ -576,7 +600,7 @@ to the matching value.
 
 Outbound `media_path` values are confined to `WHATSAPP_MEDIA_ROOTS`. The default
 outbox is `~/.local/share/whatsapp-mcp/outbox`, created on bridge startup. Move
-files there before calling `send_file` or `send_audio_message`, or set
+files there before calling `send_file`, `send_album` or `send_audio_message`, or set
 `WHATSAPP_MEDIA_ROOTS` to a colon-separated list of absolute directories.
 
 ### Connection status and phone linking
@@ -961,6 +985,7 @@ flowchart LR
     subgraph GoAPI["Go Bridge REST API"]
         direction TB
         SEND["/api/send"]
+        ALBUM["/api/album"]
         READ["/api/mark-read"]
         DOWN["/api/download"]
         REACT["/api/react"]

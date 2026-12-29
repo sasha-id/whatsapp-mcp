@@ -53,6 +53,9 @@ from whatsapp import (
     search_contacts as whatsapp_search_contacts,
 )
 from whatsapp import (
+    send_album as whatsapp_send_album,
+)
+from whatsapp import (
     send_audio_message as whatsapp_audio_voice_message,
 )
 from whatsapp import (
@@ -349,6 +352,8 @@ def send_message(
 ) -> dict[str, Any]:
     """Send a WhatsApp message to a person or group. For group chats use the JID.
 
+    When files go along, put the text in the caption of send_album or send_file instead of a separate message.
+
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
@@ -454,6 +459,29 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, A
 
 
 @mcp.tool()
+def send_album(recipient: str, media_paths: list[str], caption: str = "") -> dict[str, Any]:
+    """Send two or more photos or videos as one WhatsApp album: one bubble, with the text as its caption.
+
+    Use this instead of several send_file calls or a separate send_message for
+    the text. Photos and videos only; documents and audio go with send_file.
+    From a client on another machine, stage each file with prepare_upload first.
+
+    Args:
+        recipient: Either a phone number with country code (no + or symbols),
+                 or a JID (e.g., "123456789@s.whatsapp.net" or "123456789@g.us")
+        media_paths: Absolute paths to 2 to 100 photos and videos, in the order to show them
+        caption: Optional text for the whole album; WhatsApp keeps it on the first item
+
+    Returns:
+        A dictionary with success status, a status message and sent (media_path and
+        message id of each file that went out). When success is false, failed is the
+        file whose send failed, which may still have arrived, and not_sent the files
+        that were not sent: never send the whole album again without checking the chat.
+    """
+    return whatsapp_send_album(recipient, media_paths, caption)
+
+
+@mcp.tool()
 def send_audio_message(recipient: str, media_path: str) -> dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
 
@@ -516,8 +544,8 @@ def prepare_upload(filename: str) -> dict[str, Any]:
 
     For a client on another machine than the server (http/sse transport with
     WHATSAPP_MEDIA_BASE_URL set). PUT the file's bytes to url, e.g.
-    `curl --fail -T ./report.pdf "<url>"`, then call send_file (or
-    send_audio_message) with media_path. The url accepts one upload and expires
+    `curl --fail -T ./report.pdf "<url>"`, then call send_file,
+    send_album or send_audio_message with media_path. The url accepts one upload and expires
     after an hour or when the server restarts.
 
     Args:
